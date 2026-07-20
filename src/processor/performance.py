@@ -55,7 +55,7 @@ def add_drawdown(df: pd.DataFrame) -> pd.DataFrame:
     dd_days = np.zeros(len(df), dtype=int)
     days = 0
     for i in range(len(df)):
-        if drawdown[i] == 0:
+        if abs(drawdown[i]) < 1e-12:
             days = 0
         else:
             days += 1
@@ -180,10 +180,17 @@ def calc_sharpe_ratio(
     risk_free: float = 0.03,
     trading_days: int = 252,
 ) -> float:
-    """夏普比率 = (年化收益 - 无风险利率) / 年化波动率。"""
-    ann_ret = calc_annual_return(df, trading_days)
+    """夏普比率 = (算术年化收益 - 无风险利率) / 年化波动率。
+
+    标准公式使用日收益率的算术均值年化，而非 CAGR（几何）。
+    """
+    returns = _get_return_series(df)
+    if returns is None:
+        return float("nan")
+    daily_mean = returns.mean()
+    ann_ret = float(daily_mean * trading_days)
     vol = calc_volatility(df, trading_days)
-    if pd.isna(ann_ret) or pd.isna(vol) or vol == 0:
+    if pd.isna(ann_ret) or pd.isna(vol) or abs(vol) < 1e-12:
         return float("nan")
     return float((ann_ret - risk_free) / vol)
 
@@ -193,7 +200,7 @@ def calc_calmar_ratio(df: pd.DataFrame, risk_free: float = 0.03) -> float:
     ann_ret = calc_annual_return(df)
     dd_info = calc_max_drawdown(df)
     max_dd = dd_info.get("max_dd", float("nan"))
-    if pd.isna(ann_ret) or pd.isna(max_dd) or max_dd == 0:
+    if pd.isna(ann_ret) or pd.isna(max_dd) or abs(max_dd) < 1e-12:
         return float("nan")
     return float((ann_ret - risk_free) / abs(max_dd))
 
@@ -220,7 +227,7 @@ def calc_profit_loss_ratio(df: pd.DataFrame) -> float:
     if len(pos) == 0 or len(neg) == 0:
         return float("nan")
     avg_loss = abs(neg.mean())
-    if avg_loss == 0:
+    if abs(avg_loss) < 1e-12:
         return float("nan")
     return float(pos.mean() / avg_loss)
 

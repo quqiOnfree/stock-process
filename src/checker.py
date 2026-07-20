@@ -43,6 +43,8 @@ def check_daily_data(df: pd.DataFrame, stock_code: str) -> QualityReport:
         report.warnings.append("DataFrame 为空，跳过检查")
         return report
 
+    df = df.copy()  # 不修改调用方的 DataFrame
+
     # 1. 关键列缺失值
     key_cols = ["open", "high", "low", "close", "volume"]
     for col in key_cols:
@@ -60,11 +62,8 @@ def check_daily_data(df: pd.DataFrame, stock_code: str) -> QualityReport:
             report.warnings.append(f"重复日期: {dupes} 行")
 
     # 3-6 需要数值列，先做临时转换
-    numeric_map = {
-        "open": float, "high": float, "low": float, "close": float,
-        "volume": float, "pctChg": float,
-    }
-    for col, dtype in numeric_map.items():
+    numeric_cols = ("open", "high", "low", "close", "volume", "pctChg")
+    for col in numeric_cols:
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce")
 

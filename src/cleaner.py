@@ -147,17 +147,18 @@ def clean_daily_data(df: pd.DataFrame) -> pd.DataFrame:
             df[col] = df[col].astype("Int64")
 
     # 2. 枚举列: 数字 → PG ENUM 标签
+    # 注意: baostock 可能返回空字符串（如停牌时），需同时检查 NaN 和空字符串
     if "adjustflag" in df.columns:
         df["adjustflag"] = df["adjustflag"].apply(
-            lambda v: AdjustFlag(int(v)).name.lower() if pd.notna(v) else None
+            lambda v: AdjustFlag(int(v)).name.lower() if pd.notna(v) and str(v).strip() != "" else None
         )
     if "tradestatus" in df.columns:
         df["tradestatus"] = df["tradestatus"].apply(
-            lambda v: TradeStatus(int(v)).name.lower() if pd.notna(v) else None
+            lambda v: TradeStatus(int(v)).name.lower() if pd.notna(v) and str(v).strip() != "" else None
         )
     if "isST" in df.columns:
         df["isST"] = df["isST"].apply(
-            lambda v: IsST(int(v)).name.lower() if pd.notna(v) else None
+            lambda v: IsST(int(v)).name.lower() if pd.notna(v) and str(v).strip() != "" else None
         )
 
     # 3. date → datetime

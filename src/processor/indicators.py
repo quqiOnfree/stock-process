@@ -113,9 +113,9 @@ def add_rsi(
         # Step 3: RSI
         rsi_col = np.full(n, np.nan)
         for i in range(p, n):
-            if avg_loss[i] == 0:
+            if avg_loss[i] < 1e-12:
                 rsi_col[i] = 100.0  # 无下跌 → 超买
-            elif avg_gain[i] == 0:
+            elif avg_gain[i] < 1e-12:
                 rsi_col[i] = 0.0    # 无上涨 → 超卖
             else:
                 rs = avg_gain[i] / avg_loss[i]
@@ -185,9 +185,12 @@ def add_kdj(
     k_arr[first] = rsv_arr[first]
     d_arr[first] = k_arr[first]
 
-    # Wilder's smoothing
+    # Wilder's smoothing — NaN RSV 时继承前一日值，防止 NaN 永久传播
     for i in range(first + 1, m):
-        k_arr[i] = (k_arr[i - 1] * (k_period - 1) + rsv_arr[i]) / k_period
+        if np.isnan(rsv_arr[i]):
+            k_arr[i] = k_arr[i - 1]
+        else:
+            k_arr[i] = (k_arr[i - 1] * (k_period - 1) + rsv_arr[i]) / k_period
         d_arr[i] = (d_arr[i - 1] * (d_period - 1) + k_arr[i]) / d_period
 
     df["k"] = k_arr
