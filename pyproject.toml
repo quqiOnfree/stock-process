@@ -1,0 +1,14 @@
+[project]
+name = "stock-process"
+version = "0.1.0"
+description = "股票数据处理流水线 — fetch → check → clean → store"
+requires-python = ">=3.11"
+dependencies = [
+    "baostock>=0.9.3",
+    "loguru>=0.7.3",
+    "matplotlib>=3.11.0",
+    "pandas>=3.0.3",
+    "psycopg>=3.3.4",
+    "psycopg-pool>=3.3.1",
+    "pyyaml>=6.0.3",
+]

@@ -1,0 +1,7 @@
+{
+  "enabledPlugins": {
+    "baostock@baostock-skill": true,
+    "claude-api@anthropic-agent-skills": true,
+    "pg@aiguide": true
+  }
+}

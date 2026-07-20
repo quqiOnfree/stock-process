@@ -1,0 +1,24 @@
+# 数据范围
+data:
+  daily:
+    start_date: "2020-01-01"
+    end_date: "2025-12-31"
+    adjust_flags: [1, 2, 3]          # 1=后复权, 2=前复权, 3=不复权
+  financial:
+    start_year: 2020
+    end_year: 2025
+    quarters: [1, 2, 3, 4]
+
+# 股票清单在 stocks.py 中定义（Python 模块，灵活可扩展）
+
+# 数据库连接
+database:
+  host: "localhost"
+  port: 5432
+  dbname: "stock_db"
+  user: "postgres"
+  password: "password"
+
+# 日志
+logging:
+  level: "INFO"
