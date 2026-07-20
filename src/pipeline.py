@@ -36,9 +36,30 @@ class StockPipeline:
             logger.error(f"数据库初始化失败，流水线终止: {e}")
             sys.exit(1)
 
-        # 2. 进入 baostock 会话
+        # 2. 拉取行业分类（全市场一次，在股票循环之前）
         with BaoStockFetcher() as fetcher:
+            try:
+                logger.info("拉取行业分类数据...")
+                df_industry = fetcher.fetch_stock_industry()
+                if not df_industry.empty:
+                    # baostock 字段名 → DB 列名
+                    df_industry = df_industry.rename(columns={
+                        "code_name": "name",
+                        "industryClassification": "industry_classification",
+                        "updateDate": "update_date",
+                    })
+                    self.db.upsert_stock_industry(df_industry)
+                    logger.info(f"行业分类入库: {len(df_industry)} 只股票")
+                else:
+                    logger.warning("行业分类数据为空，跳过")
+            except Exception as e:
+                logger.error(f"行业分类拉取失败: {e}")
+
             for i, stock in enumerate(self.stocks, 1):
+                # 间歇 0.3s 防 baostock 限流
+                if i > 1:
+                    import time
+                    time.sleep(0.3)
                 logger.info(f"[{i}/{len(self.stocks)}] 开始处理: {stock.code} ({stock.name})")
                 try:
                     result = self._process_single_stock(fetcher, stock)

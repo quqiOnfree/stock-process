@@ -106,3 +106,15 @@ CREATE TABLE IF NOT EXISTS financial_data (
 
 CREATE INDEX IF NOT EXISTS idx_financial_code
     ON financial_data (code, stat_date);
+
+-- 行业分类（申万标准，截面参考数据）
+CREATE TABLE IF NOT EXISTS stock_industry (
+    code                    TEXT NOT NULL,
+    name                    TEXT,
+    industry                TEXT,
+    industry_classification TEXT,
+    update_date             DATE,
+    created_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT pk_stock_industry PRIMARY KEY (code)
+);

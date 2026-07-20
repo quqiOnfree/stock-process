@@ -127,6 +127,19 @@ CREATE INDEX IF NOT EXISTS idx_financial_code
     ON financial_data (code, stat_date);
 """
 
+CREATE_STOCK_INDUSTRY = """
+CREATE TABLE IF NOT EXISTS stock_industry (
+    code                    TEXT NOT NULL,
+    name                    TEXT,
+    industry                TEXT,
+    industry_classification TEXT,
+    update_date             DATE,
+    created_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT pk_stock_industry PRIMARY KEY (code)
+);
+"""
+
 
 # ── 列顺序（与 DDL 一致） ────────────────────────────
 
@@ -150,6 +163,10 @@ FINANCIAL_DATA_COLS = [
     "dupont_roe", "dupont_asset_sto_equity", "dupont_asset_turn",
     "dupont_pnitoni", "dupont_nitogr", "dupont_tax_burden",
     "dupont_int_burden", "dupont_ebittogr",
+]
+
+STOCK_INDUSTRY_COLS = [
+    "code", "name", "industry", "industry_classification", "update_date",
 ]
 
 
@@ -177,6 +194,7 @@ class StockDB:
             conn.execute(CREATE_ENUM_TYPES)
             conn.execute(CREATE_DAILY_KLINE)
             conn.execute(CREATE_FINANCIAL_DATA)
+            conn.execute(CREATE_STOCK_INDUSTRY)
             conn.commit()
         logger.info("数据库初始化完成（枚举类型 + 表）")
 
@@ -253,6 +271,41 @@ class StockDB:
         logger.debug(f"财报 upsert: {len(rows)} 行")
         return len(rows)
 
+    def upsert_stock_industry(self, df: pd.DataFrame) -> int:
+        """Upsert 行业分类数据。ON CONFLICT (code) DO UPDATE。"""
+        if df.empty:
+            return 0
+
+        available = [c for c in STOCK_INDUSTRY_COLS if c in df.columns]
+        df_sub = df[available].copy()
+
+        if "update_date" in df_sub.columns:
+            df_sub["update_date"] = pd.to_datetime(df_sub["update_date"]).dt.date
+
+        rows = _df_to_tuples(df_sub, available)
+
+        update_cols = [c for c in available if c != "code"]
+        set_clause = ", ".join([f"{c} = EXCLUDED.{c}" for c in update_cols])
+        set_clause += ", updated_at = now()"
+
+        placeholders = ", ".join([f"%({c})s" for c in available])
+
+        sql = f"""
+            INSERT INTO stock_industry ({', '.join(available)})
+            VALUES ({placeholders})
+            ON CONFLICT (code) DO UPDATE SET
+                {set_clause}
+        """
+
+        records = [{c: val for c, val in zip(available, row)} for row in rows]
+
+        with self._get_pool().connection() as conn:
+            with conn.cursor() as cur:
+                cur.executemany(sql, records)
+            conn.commit()
+        logger.debug(f"行业分类 upsert: {len(rows)} 行")
+        return len(rows)
+
     def query_daily(
         self,
         code: str,
@@ -296,6 +349,107 @@ class StockDB:
                     ORDER BY stat_date DESC
                 """
                 cur.execute(sql, {"code": code})
+                rows = cur.fetchall()
+                cols = [d.name for d in cur.description]
+        return pd.DataFrame(rows, columns=cols)
+
+    def query_daily_snapshot(
+        self, date: str, adjustflag: str = "forward"
+    ) -> pd.DataFrame:
+        """取某一日所有股票的日线快照。返回 DataFrame，含 code 列。"""
+        with self._get_pool().connection() as conn:
+            with conn.cursor() as cur:
+                sql = """
+                    SELECT * FROM daily_kline
+                    WHERE trade_date = %(date)s
+                      AND adjustflag = %(adj)s
+                    ORDER BY code
+                """
+                cur.execute(sql, {"date": date, "adj": adjustflag})
+                rows = cur.fetchall()
+                cols = [d.name for d in cur.description]
+        return pd.DataFrame(rows, columns=cols)
+
+    def query_latest_financials(self) -> pd.DataFrame:
+        """取所有股票的最新一期财报。每只股票取 stat_date 最大的那条。"""
+        with self._get_pool().connection() as conn:
+            with conn.cursor() as cur:
+                sql = """
+                    SELECT DISTINCT ON (code) *
+                    FROM financial_data
+                    ORDER BY code, stat_date DESC
+                """
+                cur.execute(sql)
+                rows = cur.fetchall()
+                cols = [d.name for d in cur.description]
+        return pd.DataFrame(rows, columns=cols)
+
+    def query_financials_bulk(
+        self, codes: list[str], quarters: int = 12
+    ) -> pd.DataFrame:
+        """批量取多只股票的近 N 期财报（按 stat_date 降序，每只股票取最近 N 条）。"""
+        if not codes:
+            return pd.DataFrame()
+        with self._get_pool().connection() as conn:
+            with conn.cursor() as cur:
+                sql = """
+                    SELECT * FROM (
+                        SELECT *,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY code ORDER BY stat_date DESC
+                               ) AS rn
+                        FROM financial_data
+                        WHERE code = ANY(%(codes)s)
+                    ) sub
+                    WHERE rn <= %(quarters)s
+                    ORDER BY code, stat_date DESC
+                """
+                cur.execute(sql, {"codes": codes, "quarters": quarters})
+                rows = cur.fetchall()
+                cols = [d.name for d in cur.description]
+        df = pd.DataFrame(rows, columns=cols)
+        if "rn" in df.columns:
+            df = df.drop(columns=["rn"])
+        return df
+
+    def query_all_industries(self) -> pd.DataFrame:
+        """取全量行业分类。返回 DataFrame，含 code, industry 列。"""
+        with self._get_pool().connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT code, name, industry FROM stock_industry")
+                rows = cur.fetchall()
+                cols = [d.name for d in cur.description]
+        return pd.DataFrame(rows, columns=cols)
+
+    def query_daily_history(
+        self, end_date: str, lookback_days: int = 252,
+        adjustflag: str = "forward",
+    ) -> pd.DataFrame:
+        """取所有股票在 end_date 往前 lookback_days 天内的日线数据。
+
+        用于波动率、动量因子等需要历史序列的计算。
+        """
+        with self._get_pool().connection() as conn:
+            with conn.cursor() as cur:
+                sql = """
+                    SELECT d.* FROM daily_kline d
+                    JOIN (
+                        SELECT code, MAX(trade_date) AS latest
+                        FROM daily_kline
+                        WHERE trade_date <= %(end_date)s
+                          AND adjustflag = %(adj)s
+                        GROUP BY code
+                    ) sub ON d.code = sub.code
+                    WHERE d.trade_date >= sub.latest - make_interval(days => %(lookback)s)
+                      AND d.trade_date <= sub.latest
+                      AND d.adjustflag = %(adj)s
+                    ORDER BY d.code, d.trade_date
+                """
+                cur.execute(sql, {
+                    "end_date": end_date,
+                    "adj": adjustflag,
+                    "lookback": lookback_days,
+                })
                 rows = cur.fetchall()
                 cols = [d.name for d in cur.description]
         return pd.DataFrame(rows, columns=cols)

@@ -214,3 +214,14 @@ class BaoStockFetcher:
             merged = merged.merge(df_clean, on=key_cols, how="outer")
 
         return merged
+
+    def fetch_stock_industry(self) -> pd.DataFrame:
+        """拉取全市场股票行业分类（申万标准）。
+
+        不传 code 参数，一次性返回所有 A 股的行业分类。
+        返回字段: updateDate, code, code_name, industry, industryClassification
+        """
+        def _do():
+            rs = bs.query_stock_industry()
+            return self._query_to_df(rs)
+        return self._retry_query(_do)
