@@ -2,5 +2,6 @@
 __pycache__/
 *.py[cod]
 logs/
+_cache/
 config.yaml
 setup_db.py

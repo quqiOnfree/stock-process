@@ -571,3 +571,258 @@ def plot_compare_netvalue(
         fig.savefig(save, dpi=150, bbox_inches="tight")
         plt.close(fig)
     return fig
+
+
+# ═══════════════════════════════════════════════════════════════
+# Layer 1: 回测专用图表
+# ═══════════════════════════════════════════════════════════════
+
+def plot_backtest_equity(
+    result,
+    title: str = "",
+    save: str | None = None,
+) -> plt.Figure:
+    """回测仪表盘：净值曲线 + 回撤 + 因子权重热力图。
+
+    Args:
+        result: BacktestResult 实例
+        title: 图表标题
+        save: 保存路径（可选）
+    """
+    equity = result.equity_curve.dropna()
+    daily_ret = result.daily_returns.dropna()
+    weights_log = result.factor_weights_log
+
+    has_weights = len(weights_log) > 1  # 至少 2 期才有热力图价值
+
+    # 子图数量
+    n_rows = 3 if has_weights else 2
+    height_ratios = [3, 1.5, 1] if has_weights else [3, 1.5]
+
+    fig, axes = plt.subplots(
+        n_rows, 1, figsize=(16, 4 + n_rows * 2.5),
+        gridspec_kw={"height_ratios": height_ratios},
+        sharex=True,
+    )
+    if n_rows == 1:
+        axes = [axes]
+
+    fig.suptitle(title or "回测仪表盘", fontsize=14, fontweight="bold", y=0.98)
+    fig.subplots_adjust(hspace=0.08, top=0.94, bottom=0.08, left=0.06, right=0.97)
+
+    dates = pd.to_datetime(equity.index)
+
+    # ── [0] 净值曲线 ──
+    ax0 = axes[0]
+    ax0.plot(dates, equity.values, color="#2980B9", linewidth=1.2, label="组合净值")
+    ax0.axhline(y=1.0, color="gray", linewidth=0.5, linestyle="--", alpha=0.6)
+
+    # 标注调仓日 (竖线)
+    for h in result.holdings_log:
+        rd = pd.to_datetime(h["date"])
+        if rd >= dates[0] and rd <= dates[-1]:
+            ax0.axvline(x=rd, color="#E74C3C", linewidth=0.3, alpha=0.3)
+
+    ax0.set_ylabel("净值", fontsize=9)
+    ax0.legend(fontsize=7, loc="upper left")
+    ax0.grid(True, alpha=0.3, linewidth=0.5)
+    ax0.tick_params(labelsize=8)
+
+    # 标注起始值和终值
+    if len(equity) > 0:
+        ax0.annotate(f'{equity.iloc[0]:.2f}', xy=(dates[0], equity.iloc[0]),
+                     fontsize=7, color="#2980B9", ha="left", va="bottom")
+        ax0.annotate(f'{equity.iloc[-1]:.2f}', xy=(dates[-1], equity.iloc[-1]),
+                     fontsize=7, color="#2980B9", ha="right", va="bottom")
+
+    # ── [1] 回撤 ──
+    ax1 = axes[1]
+    running_max = equity.cummax()
+    drawdown = (equity - running_max) / running_max
+    ax1.fill_between(dates, drawdown.values, 0,
+                     color="#E74C3C", alpha=0.25, label="回撤")
+    ax1.plot(dates, drawdown.values, color="#E74C3C", linewidth=0.7)
+    ax1.set_ylabel("回撤", fontsize=9)
+    ax1.yaxis.set_major_formatter(plt.FuncFormatter(lambda y, _: f"{y:.0%}"))
+    ax1.grid(True, alpha=0.3, linewidth=0.5)
+    ax1.tick_params(labelsize=8)
+
+    # 标注最大回撤
+    max_dd_idx = drawdown.idxmin()
+    if pd.notna(max_dd_idx):
+        max_dd_val = drawdown.loc[max_dd_idx]
+        ax1.annotate(f'MaxDD: {max_dd_val:.1%}',
+                     xy=(pd.to_datetime(max_dd_idx), max_dd_val),
+                     fontsize=8, color="#C0392B", fontweight="bold",
+                     ha="center", va="top")
+
+    # ── [2] 因子权重热力图 ──
+    if has_weights:
+        ax2 = axes[2]
+        factor_names = list(weights_log[0]["weights"].keys())
+        rebal_dates = [w["date"] for w in weights_log]
+
+        matrix = np.zeros((len(factor_names), len(rebal_dates)))
+        for j, wl in enumerate(weights_log):
+            for i, fn in enumerate(factor_names):
+                matrix[i, j] = wl["weights"].get(fn, 0.0)
+
+        from matplotlib.colors import LinearSegmentedColormap
+        cmap = LinearSegmentedColormap.from_list(
+            "icir", ["#C0392B", "#F5F5F5", "#27AE60"], N=256,
+        )
+        vmax = max(abs(matrix).max(), 0.01)
+
+        im = ax2.imshow(matrix, aspect="auto", cmap=cmap,
+                        vmin=-vmax, vmax=vmax)
+
+        ax2.set_yticks(range(len(factor_names)))
+        ax2.set_yticklabels(factor_names, fontsize=7)
+
+        n_dates = len(rebal_dates)
+        step = max(1, n_dates // 20)
+        ax2.set_xticks(range(0, n_dates, step))
+        ax2.set_xticklabels(
+            [rebal_dates[i][:7] for i in range(0, n_dates, step)],
+            fontsize=6, rotation=45, ha="right",
+        )
+        ax2.set_ylabel("因子权重", fontsize=9)
+
+        cbar = fig.colorbar(im, ax=ax2, orientation="vertical", shrink=0.9, pad=0.02)
+        cbar.ax.tick_params(labelsize=6)
+
+    # x 轴日期
+    _set_datetime_labels(axes[-1], dates)
+
+    if save:
+        fig.savefig(save, dpi=150, bbox_inches="tight")
+        plt.close(fig)
+    return fig
+
+
+def plot_backtest_summary(
+    result,
+    title: str = "",
+    save: str | None = None,
+) -> plt.Figure:
+    """回测绩效汇总：年度收益柱状图 + 绩效指标表。
+
+    Args:
+        result: BacktestResult 实例
+        title: 图表标题
+        save: 保存路径（可选）
+    """
+    fig, (ax_bar, ax_table) = plt.subplots(
+        1, 2, figsize=(14, 5.5),
+        gridspec_kw={"width_ratios": [1.2, 0.8]},
+    )
+
+    fig.suptitle(title or "回测绩效汇总", fontsize=14, fontweight="bold", y=0.98)
+    fig.subplots_adjust(top=0.90, bottom=0.12, left=0.06, right=0.97, wspace=0.25)
+
+    # ── 左: 年度收益柱状图 ──
+    daily_ret = result.daily_returns.dropna()
+    if not daily_ret.empty:
+        daily_ret.index = pd.to_datetime(daily_ret.index)
+        annual_ret = daily_ret.resample("YE").apply(
+            lambda x: (1 + x).prod() - 1 if len(x) > 0 else np.nan,
+        )
+        annual_ret = annual_ret.dropna()
+
+        if not annual_ret.empty:
+            colors = ["#27AE60" if v >= 0 else "#E74C3C" for v in annual_ret.values]
+            bars = ax_bar.bar(
+                range(len(annual_ret)), annual_ret.values,
+                color=colors, edgecolor="white", linewidth=0.5,
+            )
+            ax_bar.set_xticks(range(len(annual_ret)))
+            ax_bar.set_xticklabels(
+                [d.strftime("%Y") for d in annual_ret.index],
+                fontsize=8, rotation=0,
+            )
+            ax_bar.yaxis.set_major_formatter(
+                plt.FuncFormatter(lambda y, _: f"{y:.0%}")
+            )
+            ax_bar.axhline(y=0, color="gray", linewidth=0.5, linestyle="-")
+
+            # 数值标注
+            for bar, val in zip(bars, annual_ret.values):
+                offset = 0.02 if val >= 0 else -0.06
+                ax_bar.text(
+                    bar.get_x() + bar.get_width() / 2,
+                    bar.get_height() + offset,
+                    f"{val:.1%}", ha="center", fontsize=8,
+                    color="#27AE60" if val >= 0 else "#E74C3C",
+                )
+
+        ax_bar.set_title("年度收益", fontsize=10, fontweight="bold")
+        ax_bar.grid(True, alpha=0.3, linewidth=0.5, axis="y")
+        ax_bar.tick_params(labelsize=8)
+
+    # ── 右: 绩效指标表 ──
+    ax_table.axis("off")
+    metrics = result.metrics
+    if metrics:
+        rows = [
+            ["指标", "数值"],
+            ["回测区间",
+             f"{result.holdings_log[0]['date'] if result.holdings_log else 'N/A'} → "
+             f"{result.holdings_log[-1]['date'] if result.holdings_log else 'N/A'}"],
+            ["年化收益", metrics.get("annual_return", "N/A")],
+            ["年化波动", metrics.get("annual_volatility", "N/A")],
+            ["夏普比率", metrics.get("sharpe_ratio", "N/A")],
+            ["最大回撤", metrics.get("max_drawdown", "N/A")],
+            ["卡玛比率", metrics.get("calmar_ratio", "N/A")],
+            ["胜率", metrics.get("win_rate", "N/A")],
+            ["盈亏比", metrics.get("profit_loss_ratio", "N/A")],
+        ]
+        if result.turnover:
+            avg_to = np.mean(result.turnover)
+            rows.append(["平均换手率", f"{avg_to:.1%}"])
+
+        table = ax_table.table(
+            cellText=rows,
+            cellLoc="center",
+            loc="center",
+            colWidths=[0.35, 0.35],
+        )
+        table.auto_set_font_size(False)
+        table.set_fontsize(8)
+        table.scale(1, 1.6)
+
+        # 表头样式
+        for j in range(2):
+            cell = table[(0, j)]
+            cell.set_facecolor("#2C3E50")
+            cell.set_text_props(color="white", fontweight="bold")
+
+        # 隔行底色
+        for i in range(1, len(rows)):
+            bg = "#F8F9FA" if i % 2 == 0 else "#FFFFFF"
+            for j in range(2):
+                table[(i, j)].set_facecolor(bg)
+
+    ax_table.set_title("绩效指标", fontsize=10, fontweight="bold", y=1.02)
+
+    if save:
+        fig.savefig(save, dpi=150, bbox_inches="tight")
+        plt.close(fig)
+    return fig
+
+
+# ── 内部工具 ──────────────────────────────────────────
+
+def _set_datetime_labels(ax: plt.Axes, dates: pd.DatetimeIndex) -> None:
+    """在底部轴设置日期标签。"""
+    n = len(dates)
+    if n < 2:
+        return
+    total_days = (dates[-1] - dates[0]).days
+    n_ticks = min(12, n)
+    step = max(1, n // n_ticks)
+    indices = range(0, n, step)
+    fmt = "%Y-%m" if total_days > 365 else "%m-%d"
+    ax.set_xticks([dates[i] for i in indices])
+    ax.set_xticklabels([dates[i].strftime(fmt) for i in indices],
+                       rotation=0, fontsize=8)
+    ax.set_xlim(dates[0], dates[-1])

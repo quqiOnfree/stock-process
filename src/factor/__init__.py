@@ -30,6 +30,7 @@ from .volatility import calc_volatility_factors
 from .momentum import calc_momentum_factors
 from .sentiment import calc_sentiment_factors
 from .size import calc_size_factors
+from .ic_ir import compute_ic_ir_weights
 from .normalizer import normalize, industry_neutralize
 
 __all__ = [
@@ -41,6 +42,7 @@ __all__ = [
     "calc_momentum_factors",
     "calc_sentiment_factors",
     "calc_size_factors",
+    "compute_ic_ir_weights",
     "normalize",
     "industry_neutralize",
 ]

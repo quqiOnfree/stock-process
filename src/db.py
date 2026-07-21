@@ -454,6 +454,154 @@ class StockDB:
                 cols = [d.name for d in cur.description]
         return pd.DataFrame(rows, columns=cols)
 
+    def query_financials_as_of(
+        self, date: str, codes: list[str],
+    ) -> pd.DataFrame:
+        """取所有股票在指定日期之前的最新一期财报（无未来信息）。
+
+        Args:
+            date: 截面日期，如 "2025-06-30"
+            codes: 股票代码列表
+
+        Returns:
+            DataFrame, 每只股票一条记录，stat_date <= date 的最新一期。
+        """
+        if not codes:
+            return pd.DataFrame()
+        with self._get_pool().connection() as conn:
+            with conn.cursor() as cur:
+                sql = """
+                    SELECT DISTINCT ON (code) *
+                    FROM financial_data
+                    WHERE code = ANY(%(codes)s)
+                      AND stat_date <= %(date)s
+                    ORDER BY code, stat_date DESC
+                """
+                cur.execute(sql, {"codes": codes, "date": date})
+                rows = cur.fetchall()
+                cols = [d.name for d in cur.description]
+        return pd.DataFrame(rows, columns=cols)
+
+    def query_month_ends(
+        self, end_date: str, lookback_months: int = 12,
+    ) -> list[str]:
+        """取 end_date 往前 lookback_months 个月，每月的最后一个交易日。
+
+        Args:
+            end_date: 目标日期
+            lookback_months: 往前回溯月数
+
+        Returns:
+            list of date strings，按时间升序排列。
+        """
+        with self._get_pool().connection() as conn:
+            with conn.cursor() as cur:
+                sql = """
+                    SELECT DISTINCT trade_date
+                    FROM daily_kline
+                    WHERE trade_date <= %(end)s
+                    ORDER BY trade_date
+                """
+                cur.execute(sql, {"end": end_date})
+                dates = [row[0] for row in cur.fetchall()]
+
+        if not dates:
+            return []
+
+        # 按月份分组，取每月最后一个交易日
+        result = []
+        seen_months = set()
+        for d in sorted(dates, reverse=True):
+            month_key = (d.year, d.month)
+            if month_key not in seen_months:
+                result.append(d.isoformat())
+                seen_months.add(month_key)
+
+        result.sort()
+        return result[-lookback_months:] if len(result) > lookback_months else result
+
+    def query_forward_close(
+        self, base_date: str, forward_days: int = 21,
+        adjustflag: str = "backward",
+    ) -> pd.Series:
+        """取所有股票在 base_date 之后 forward_days 个自然日的收盘价。
+
+        用于计算前向收益 fwd_return = close_fwd / close_base - 1。
+
+        Args:
+            base_date: 基准日期
+            forward_days: 前向自然天数（非交易日）
+            adjustflag: 复权类型
+
+        Returns:
+            Series, index=code, values=close at forward date。
+            已退市或无数据的股票不会出现在 index 中。
+        """
+        with self._get_pool().connection() as conn:
+            with conn.cursor() as cur:
+                sql = """
+                    SELECT code, close
+                    FROM daily_kline
+                    WHERE trade_date = (
+                        SELECT MIN(trade_date)
+                        FROM daily_kline d2
+                        WHERE d2.code = daily_kline.code
+                          AND d2.trade_date > %(base)s
+                          AND d2.trade_date <= %(base)s::date + %(fwd)s
+                          AND d2.adjustflag = %(adj)s
+                    )
+                    AND adjustflag = %(adj)s
+                """
+                cur.execute(sql, {
+                    "base": base_date,
+                    "fwd": forward_days,
+                    "adj": adjustflag,
+                })
+                rows = cur.fetchall()
+        if not rows:
+            return pd.Series(dtype=float)
+        codes = [r[0] for r in rows]
+        closes = [float(r[1]) for r in rows]
+        return pd.Series(closes, index=codes, name="close_fwd")
+
+    def query_daily_prices(
+        self, codes: list[str], start: str, end: str, adjustflag: str = "backward",
+    ) -> pd.DataFrame:
+        """批量取多只股票在区间内的日线 close + trade_date。
+
+        用于回测中日度净值追踪。
+
+        Args:
+            codes: 股票代码列表
+            start: 开始日期
+            end: 结束日期
+            adjustflag: 复权类型
+
+        Returns:
+            DataFrame, columns=[code, trade_date, close]
+        """
+        if not codes:
+            return pd.DataFrame(columns=["code", "trade_date", "close"])
+        with self._get_pool().connection() as conn:
+            with conn.cursor() as cur:
+                sql = """
+                    SELECT code, trade_date, close
+                    FROM daily_kline
+                    WHERE code = ANY(%(codes)s)
+                      AND trade_date BETWEEN %(start)s AND %(end)s
+                      AND adjustflag = %(adj)s
+                    ORDER BY code, trade_date
+                """
+                cur.execute(sql, {
+                    "codes": codes,
+                    "start": start,
+                    "end": end,
+                    "adj": adjustflag,
+                })
+                rows = cur.fetchall()
+                cols = [d.name for d in cur.description]
+        return pd.DataFrame(rows, columns=cols)
+
     def close(self):
         """关闭连接池。"""
         if self._pool is not None:

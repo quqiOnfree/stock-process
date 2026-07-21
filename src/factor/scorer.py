@@ -34,10 +34,18 @@ class FactorCalculator:
         date: str,
         adjustflag: str = "forward",
         weights: dict | None = None,
+        use_ic_ir: bool = True,
+        ic_ir_lookback: int = 12,
+        ic_ir_decay: float = 0.9,
+        cache_dir: str | None = "_cache",
     ):
         self.db = db
         self.date = date
         self.adjustflag = adjustflag
+        self.use_ic_ir = use_ic_ir
+        self.ic_ir_lookback = ic_ir_lookback
+        self.ic_ir_decay = ic_ir_decay
+        self.cache_dir = cache_dir
         self.weights = weights or {
             "value": 0.20,
             "growth": 0.20,
@@ -51,17 +59,27 @@ class FactorCalculator:
     def run(
         self,
         industries: list[str] | None = None,
+        financials_as_of: str | None = None,
     ) -> pd.DataFrame:
-        """执行六因子计算。
+        """执行七因子计算。
 
         Args:
             industries: 可选，限定行业列表。默认全市场。
+            financials_as_of: 可选，财报截止日期（如 "2025-06-30"）。
+                             用于历史回测，确保无未来信息。
 
         Returns:
             DataFrame, index=code, 含 name, industry, composite, rank,
             以及单因子得分和子因子 rank 值。
         """
-        logger.info(f"=== 六因子计算 [{self.date}] ===")
+        logger.info(f"=== 七因子计算 [{self.date}] ===")
+
+        # ── 0. 缓存检查 ──
+        if self.cache_dir:
+            cached = self._load_cache()
+            if cached is not None:
+                logger.info(f"从缓存加载 [{self.date}]")
+                return cached
 
         # ── 1. 加载数据 ──
         logger.info("加载截面数据...")
@@ -73,8 +91,11 @@ class FactorCalculator:
         df_daily_hist = self.db.query_daily_history(
             self.date, lookback_days=252, adjustflag=self.adjustflag,
         )
-        df_fin = self.db.query_latest_financials()
         all_codes = df_daily["code"].unique().tolist()
+        if financials_as_of:
+            df_fin = self.db.query_financials_as_of(financials_as_of, all_codes)
+        else:
+            df_fin = self.db.query_latest_financials()
         df_fin_hist = self.db.query_financials_bulk(all_codes, quarters=12)
 
         # 行业分类（展示用 + 行业筛选用）
@@ -174,7 +195,16 @@ class FactorCalculator:
             return pd.DataFrame()
 
         # ── 5. 加权合成 ──
-        logger.info("合成综合得分...")
+        if self.use_ic_ir:
+            from .ic_ir import compute_ic_ir_weights
+            ic_weights = compute_ic_ir_weights(
+                self.db, self.date, self.adjustflag,
+                self.ic_ir_lookback, decay_lambda=self.ic_ir_decay,
+            )
+            if ic_weights:
+                self.weights = ic_weights
+
+        logger.info(f"合成综合得分... 权重={self.weights}")
         scores = None
         for name, series in factors.items():
             w = self.weights.get(name, 0.1)
@@ -214,6 +244,10 @@ class FactorCalculator:
         scores = scores.sort_values("composite", ascending=False)
         scores["rank"] = range(1, len(scores) + 1)
 
+        # ── 保存缓存 ──
+        if self.cache_dir:
+            self._save_cache(scores)
+
         logger.info(f"综合得分完成: {len(scores)} 只股票")
         return scores
 
@@ -237,26 +271,29 @@ class FactorCalculator:
         if not has_ind and not has_mkt:
             return series
 
+        # 先统一计算 common_idx（所有过滤条件取交集），再建哑变量
         common_idx = series.dropna().index
-        dummy_parts = []
-
         if has_ind:
-            ind_clean = industry_series.dropna()
-            common_idx = common_idx.intersection(ind_clean.index)
+            common_idx = common_idx.intersection(industry_series.dropna().index)
+        if has_mkt:
+            common_idx = common_idx.intersection(mkt_cap_decile_series.dropna().index)
+
+        if len(common_idx) < 10:
+            return series
+
+        dummy_parts = []
+        if has_ind:
             ind_dummies = pd.get_dummies(
-                ind_clean.loc[common_idx], drop_first=True,
+                industry_series.loc[common_idx], drop_first=True,
             )
             dummy_parts.append(ind_dummies)
-
         if has_mkt:
-            mkt_clean = mkt_cap_decile_series.dropna()
-            common_idx = common_idx.intersection(mkt_clean.index)
             mkt_dummies = pd.get_dummies(
-                mkt_clean.loc[common_idx], drop_first=True, prefix="mkt",
+                mkt_cap_decile_series.loc[common_idx], drop_first=True, prefix="mkt",
             )
             dummy_parts.append(mkt_dummies)
 
-        if not dummy_parts or len(common_idx) < 10:
+        if not dummy_parts:
             return series
 
         X = pd.concat(dummy_parts, axis=1).astype(float)
@@ -301,3 +338,34 @@ class FactorCalculator:
         n_after = len(df_daily)
         logger.info(f"股票池过滤: {n_before} → {n_after} (排除 ST/停牌/无估值)")
         return df_daily
+
+    # ── 缓存 ────────────────────────────────────────────
+
+    def _cache_key(self) -> str:
+        """缓存文件键：date_adj_useicir"""
+        return f"{self.date}_{self.adjustflag}_{int(self.use_ic_ir)}"
+
+    def _cache_path(self) -> str:
+        """缓存文件路径。"""
+        from pathlib import Path
+        d = Path(self.cache_dir)
+        d.mkdir(exist_ok=True)
+        return str(d / f"factors_{self._cache_key()}.parquet")
+
+    def _load_cache(self) -> pd.DataFrame | None:
+        """尝试从缓存加载因子得分。"""
+        import os
+        path = self._cache_path()
+        if os.path.exists(path):
+            try:
+                return pd.read_parquet(path)
+            except Exception:
+                return None
+        return None
+
+    def _save_cache(self, df: pd.DataFrame) -> None:
+        """保存因子得分到缓存。"""
+        try:
+            df.to_parquet(self._cache_path(), index=True)
+        except Exception as e:
+            logger.debug(f"缓存写入失败: {e}")

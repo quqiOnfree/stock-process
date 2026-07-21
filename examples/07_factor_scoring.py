@@ -30,6 +30,8 @@ def main():
         db,
         date,
         adjustflag="backward",
+        ic_ir_lookback=12,
+        ic_ir_decay=0.82,
     )
 
     scores = calc.run()
