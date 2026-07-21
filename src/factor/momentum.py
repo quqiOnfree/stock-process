@@ -64,12 +64,5 @@ def calc_momentum_factors(df_daily_hist: pd.DataFrame) -> pd.DataFrame:
 
     result = pd.DataFrame(rows).set_index("code")
 
-    # 子因子 → 百分位排名 [0,1]，自动消除量纲和异常值
-    for col in result.columns:
-        s = result[col].dropna()
-        if len(s) < 5:
-            continue
-        result[col] = s.rank(pct=True)
-
     logger.debug(f"动量/反转因子: {len(result)} 只股票")
     return result

@@ -51,13 +51,6 @@ def calc_value_factors(df_daily: pd.DataFrame) -> pd.DataFrame:
     result = pd.DataFrame(factors, index=df.index)
     result = result.dropna(how="all")  # 删掉四个子因子全 NaN 的股票
 
-    # 子因子 → 百分位排名 [0,1]，自动消除量纲和异常值
-    for col in result.columns:
-        s = result[col].dropna()
-        if len(s) < 5:
-            continue
-        result[col] = s.rank(pct=True)
-
     missing = len(df) - len(result)
     if missing:
         logger.debug(f"价值因子: {missing} 只股票无有效估值数据，已排除")

@@ -1,11 +1,13 @@
-"""因子选股模块 — 五因子体系。
+"""因子选股模块 — 七因子体系。
 
-五因子:
+七因子:
     value       — 价值 (EP/BP/SP/CFP)
     growth      — 成长 (3Y CAGR)
     quality     — 质量 (ROE/毛利率/现金流含量)
     volatility  — 低波 (波动率/最大回撤)
-    momentum    — 动量/反转 (1M反转/6M动量/12M反转)
+    momentum    — 动量/反转 (1M反转/6M动量)
+    sentiment   — 情绪 (近1月放量 vs 全年基准)
+    size        — 小市值 (-ln(mkt_cap))
 
 核心入口:
     FactorCalculator(db, date).run() → DataFrame (综合得分 + 排名)
@@ -16,10 +18,8 @@
     calc_quality_factors(df_fin)
     calc_volatility_factors(df_daily_hist)
     calc_momentum_factors(df_daily_hist)
-
-标准化:
-    normalize(df_factor, method='zscore')
-    industry_neutralize(df_factor, df_industry)
+    calc_sentiment_factors(df_daily_hist)
+    calc_size_factors(mkt_cap)
 """
 
 from .scorer import FactorCalculator
@@ -28,6 +28,8 @@ from .growth import calc_growth_factors
 from .quality import calc_quality_factors
 from .volatility import calc_volatility_factors
 from .momentum import calc_momentum_factors
+from .sentiment import calc_sentiment_factors
+from .size import calc_size_factors
 from .normalizer import normalize, industry_neutralize
 
 __all__ = [
@@ -37,6 +39,8 @@ __all__ = [
     "calc_quality_factors",
     "calc_volatility_factors",
     "calc_momentum_factors",
+    "calc_sentiment_factors",
+    "calc_size_factors",
     "normalize",
     "industry_neutralize",
 ]

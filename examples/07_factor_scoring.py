@@ -1,4 +1,4 @@
-"""示例 07：五因子选股打分。
+"""示例 07：六因子选股打分（纯 rank 驱动）。
 
 运行: uv run python examples/07_factor_scoring.py
 """
@@ -30,32 +30,14 @@ def main():
         db,
         date,
         adjustflag="backward",
-        weights={
-            "value": 0.20,
-            "growth": 0.20,
-            "quality": 0.25,
-            "volatility": 0.15,
-            "momentum": 0.20,
-        },
     )
 
-    scores = calc.run(neutralize=True)
+    scores = calc.run()
 
     if scores.empty:
         print("无有效得分！")
         db.close()
         return
-
-    # # ── 整理展示列 ──
-    # show_cols = ["rank", "code", "name", "industry", "composite",
-    #              "value", "growth", "quality", "volatility", "momentum"]
-    # df_show = scores.reset_index()[show_cols].head(20).copy()
-    # df_show["rank"] = df_show["rank"].astype(int)
-    # for c in ["composite", "value", "growth", "quality", "volatility", "momentum"]:
-    #     if c in df_show.columns:
-    #         df_show[c] = df_show[c].map(lambda x: f"{x:.3f}" if pd.notna(x) else "  N/A")
-    # # 重命名表头为中文
-    # df_show.columns = ["排名", "代码", "名称", "行业", "综合", "价值", "成长", "质量", "低波", "动量"]
 
     df_show = scores.reset_index().copy()
     df_show["rank"] = df_show["rank"].astype(int)
@@ -64,9 +46,15 @@ def main():
 
     # ── Top 20 ──
     print(f"\n{'='*100}")
-    print(f"  五因子综合排名 [{date}]  Top 20")
+    print(f"  六因子综合排名 [{date}]  Top 20")
     print(f"{'='*100}")
-    print(df_show.to_string(index=False, max_colwidth=16))
+    # 挑选展示列
+    show_cols = ["rank", "code", "composite"]
+    for f in ["value", "growth", "quality", "volatility", "momentum", "sentiment", "size"]:
+        if f in df_show.columns:
+            show_cols.append(f)
+    show_cols.extend(["name", "industry"])
+    print(df_show[show_cols].head(20).to_string(index=False, max_colwidth=20))
 
     # ── Top 1 子因子钻取 ──
     print(f"\n{'='*100}")
@@ -75,20 +63,24 @@ def main():
     drill_cols = sorted([c for c in scores.columns if "_" in c])
     for col in drill_cols:
         val = scores.iloc[0][col]
-        if not (isinstance(val, float) and val != val):  # not NaN
-            print(f"    {_cjk_ljust(col, 35)} {val:>8.3f}")
+        if isinstance(val, float) and val == val:  # not NaN
+            print(f"    {_cjk_ljust(col, 35)} {val:.3f}")
 
     # ── 统计 ──
-    print(f"\n{'='*50}")
-    print(f"  因子分布 ({len(scores)} 只股票)")
-    print(f"{'='*50}")
+    print(f"\n{'='*60}")
+    print(f"  因子分布 ({len(scores)} 只股票, 值域 [0, 1])")
+    print(f"{'='*60}")
+    factor_list = ["value", "growth", "quality", "volatility", "momentum", "sentiment", "size"]
     stats = []
-    for f in ["value", "growth", "quality", "volatility", "momentum"]:
+    for f in factor_list:
         if f in scores.columns:
             s = scores[f]
             stats.append({
-                "因子": f, "均值": f"{s.mean():.3f}", "标准差": f"{s.std():.3f}",
-                "最大": f"{s.max():.3f}", "最小": f"{s.min():.3f}",
+                "因子": f,
+                "均值": f"{s.mean():.3f}",
+                "P50": f"{s.median():.3f}",
+                "P95": f"{s.quantile(0.95):.3f}",
+                "P5": f"{s.quantile(0.05):.3f}",
             })
     print(pd.DataFrame(stats).to_string(index=False))
 
