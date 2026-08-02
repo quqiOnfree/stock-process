@@ -18,23 +18,23 @@ class StockInfo:
     name: str   # 中文名称，用于日志显示
 
 
-# def get_stocks() -> list[StockInfo]:
-#     """从数据库 stock_industry 表获取全市场股票列表。"""
-#     from src.config import load_config
-#     from src.db import StockDB
+def get_all_stocks() -> list[StockInfo]:
+    """从数据库 stock_industry 表获取全市场股票列表。"""
+    from src.config import load_config
+    from src.db import StockDB
 
-#     config = load_config("config.yaml")
-#     db = StockDB(config.database)
-#     try:
-#         with db._get_pool().connection() as conn:
-#             with conn.cursor() as cur:
-#                 cur.execute("SELECT code, name FROM stock_industry ORDER BY code")
-#                 rows = cur.fetchall()
-#         stocks = [StockInfo(code=row[0], name=row[1] or row[0]) for row in rows]
-#         logger.info(f"从 stock_industry 获取 {len(stocks)} 只股票")
-#         return stocks
-#     finally:
-#         db.close()
+    config = load_config("config.yaml")
+    db = StockDB(config.database)
+    try:
+        with db._get_pool().connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT code, name FROM stock_industry ORDER BY code")
+                rows = cur.fetchall()
+        stocks = [StockInfo(code=row[0], name=row[1] or row[0]) for row in rows]
+        logger.info(f"从 stock_industry 获取 {len(stocks)} 只股票")
+        return stocks
+    finally:
+        db.close()
 
 def get_stocks() -> list[StockInfo]:
     """从沪深300成分股获取全量股票"""

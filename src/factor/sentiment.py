@@ -37,33 +37,33 @@ def calc_sentiment_factors(df_daily_hist: pd.DataFrame) -> pd.DataFrame:
         group = group.sort_values("trade_date")
         n = len(group)
 
-        # 至少需要 22 天数据（近 1 月 + 至少 1 天基准）
-        if n < 22:
+        # 至少需要 63 天数据（3 个月，确保基准有足够样本）
+        if n < 63:
             continue
 
         row = {"code": code}
 
         # 排除最近 1 日避免微结构噪音
         recent = group.iloc[n - 22:n - 1]   # 近 21 天（排除 t-1）
-        base_1y = group.iloc[max(0, n - 252):n - 1]  # 近 252 天（排除 t-1）
+        base_1y = group.iloc[max(0, n - 252):n - 22]  # 近 231 天（排除最近 21 天观测窗 + t-1）
 
-        # 换手率异动
+        # 换手率异动（比值 clip 防止低基线爆炸）
         if "turn" in group.columns:
             turn_recent = pd.to_numeric(recent["turn"], errors="coerce").mean()
             turn_base = pd.to_numeric(base_1y["turn"], errors="coerce").mean()
             if pd.notna(turn_recent) and pd.notna(turn_base) and turn_base > 1e-12:
-                row["abn_turnover"] = float(turn_recent / turn_base)
+                row["abn_turnover"] = float(np.clip(turn_recent / turn_base, 0.1, 10.0))
             else:
                 row["abn_turnover"] = np.nan
         else:
             row["abn_turnover"] = np.nan
 
-        # 成交量异动
+        # 成交量异动（同样 clip）
         if "volume" in group.columns:
             vol_recent = pd.to_numeric(recent["volume"], errors="coerce").mean()
             vol_base = pd.to_numeric(base_1y["volume"], errors="coerce").mean()
             if pd.notna(vol_recent) and pd.notna(vol_base) and vol_base > 1e-12:
-                row["abn_volume"] = float(vol_recent / vol_base)
+                row["abn_volume"] = float(np.clip(vol_recent / vol_base, 0.1, 10.0))
             else:
                 row["abn_volume"] = np.nan
         else:

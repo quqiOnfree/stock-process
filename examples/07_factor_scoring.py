@@ -25,11 +25,12 @@ def main():
     config = load_config()
     db = StockDB(config.database)
 
-    date = "2026-07-20"
+    date = "2026-07-31"
     calc = FactorCalculator(
         db,
         date,
         adjustflag="backward",
+        use_ic_ir=True,
         ic_ir_lookback=12,
         ic_ir_decay=0.82,
     )

@@ -45,7 +45,14 @@ def calc_quality_factors(df_fin: pd.DataFrame) -> pd.DataFrame:
     # > 1.0: 利润含金量高 | 0.5-1.0: 正常 | < 0.5: 警惕应收账款虚增 | < 0: 烧钱
     if "cfo_to_np" in df.columns:
         raw = df["cfo_to_np"].astype(float)
-        # 截断极端值: [-5, 5] 范围外压缩
+        # ROE 极低（<1%）时 cfo_to_np 无意义（分母 NP 太小）
+        if "roe_avg" in df.columns:
+            raw = raw.where(df["roe_avg"].abs() > 0.01, other=np.nan)
+        else:
+            logger.warning(
+                "cfo_to_np 存在但 roe_avg 列缺失——ROE 守卫跳过，"
+                "分母（净利润）极小值的 cfo_to_np 可能被错误保留"
+            )
         factors["cfo_quality"] = raw.clip(lower=-5.0, upper=5.0)
 
     # 资产周转率 — 运营效率

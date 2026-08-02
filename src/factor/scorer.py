@@ -32,11 +32,11 @@ class FactorCalculator:
         self,
         db: StockDB,
         date: str,
-        adjustflag: str = "forward",
+        adjustflag: str = "backward",
         weights: dict | None = None,
         use_ic_ir: bool = True,
         ic_ir_lookback: int = 12,
-        ic_ir_decay: float = 0.9,
+        ic_ir_decay: float = 0.82,
         cache_dir: str | None = "_cache",
     ):
         self.db = db
@@ -76,7 +76,7 @@ class FactorCalculator:
 
         # ── 0. 缓存检查 ──
         if self.cache_dir:
-            cached = self._load_cache()
+            cached = self._load_cache(financials_as_of)
             if cached is not None:
                 logger.info(f"从缓存加载 [{self.date}]")
                 return cached
@@ -112,7 +112,15 @@ class FactorCalculator:
         )
 
         # ── 2. 过滤无效股票 ──
+        # 排除亏损股和微利股（PE<=0 或 PE>200），估值信号失真
+        if "pe_ttm" in df_daily.columns:
+            df_daily = df_daily[(df_daily["pe_ttm"] > 0) & (df_daily["pe_ttm"] < 200)]
         df_daily = self._filter_universe(df_daily)
+        # 同步过滤历史数据和财报
+        valid_codes = set(df_daily["code"].unique())
+        df_daily_hist = df_daily_hist[df_daily_hist["code"].isin(valid_codes)]
+        df_fin = df_fin[df_fin["code"].isin(valid_codes)]
+        df_fin_hist = df_fin_hist[df_fin_hist["code"].isin(valid_codes)]
 
         # 行业筛选
         if industries and df_ind is not None and not df_ind.empty:
@@ -123,18 +131,21 @@ class FactorCalculator:
             df_fin_hist = df_fin_hist[df_fin_hist["code"].isin(valid_codes)]
             logger.info(f"行业筛选 [{', '.join(industries)}]: {len(df_daily)} 只")
 
-        # 市值计算（中性化用）
+        # 市值计算（中性化用）— 仅需日线和财报，无需行业数据
         mkt_cap_series = None
         mkt_cap_decile = None
-        if df_ind is not None and not df_ind.empty:
+        if not df_daily.empty and not df_fin.empty:
             df_fin_idx = df_fin.set_index("code")
             daily_cap = df_daily.set_index("code")["close"]
-            fin_share = df_fin_idx["total_share"]
-            common_cap = daily_cap.index.intersection(fin_share.index)
-            mkt_cap_series = daily_cap.loc[common_cap] * fin_share.loc[common_cap]
-            mkt_cap_decile = pd.qcut(
-                mkt_cap_series.rank(method="first"), 10, labels=False,
-            ) if len(mkt_cap_series) >= 10 else None
+            if "total_share" in df_fin_idx.columns:
+                fin_share = df_fin_idx["total_share"]
+                common_cap = daily_cap.index.intersection(fin_share.index)
+                if len(common_cap) > 0:
+                    mkt_cap_series = daily_cap.loc[common_cap] * fin_share.loc[common_cap]
+                    if len(mkt_cap_series) >= 10:
+                        mkt_cap_decile = pd.qcut(
+                            mkt_cap_series.rank(method="first"), 10, labels=False,
+                        )
 
         # ── 3. 逐因子计算 ──
         logger.info("计算因子值...")
@@ -163,7 +174,20 @@ class FactorCalculator:
             if df_factor.empty:
                 logger.warning(f"  {name}: 无数据，跳过")
                 continue
-            # 子因子 raw → mean
+            # 子因子 winsorize(1%, 99%) → Z-score → mean
+            df_factor = df_factor.copy()
+            for col in df_factor.columns:
+                s = df_factor[col].dropna()
+                if len(s) < 20:
+                    continue
+                lo, hi = s.quantile(0.01), s.quantile(0.99)
+                s_clipped = s.clip(lower=lo, upper=hi)
+                s_std = s_clipped.std(ddof=1)
+                if abs(s_std) < 1e-10:
+                    continue
+                df_factor.loc[s_clipped.index, col] = (
+                    (s_clipped - s_clipped.mean()) / s_std
+                )
             valid_count = df_factor.notna().sum(axis=1)
             combined = df_factor.mean(axis=1, skipna=True)
             combined[valid_count < 1] = np.nan
@@ -195,6 +219,7 @@ class FactorCalculator:
             return pd.DataFrame()
 
         # ── 5. 加权合成 ──
+        default_weights = dict(self.weights)
         if self.use_ic_ir:
             from .ic_ir import compute_ic_ir_weights
             ic_weights = compute_ic_ir_weights(
@@ -202,7 +227,16 @@ class FactorCalculator:
                 self.ic_ir_lookback, decay_lambda=self.ic_ir_decay,
             )
             if ic_weights:
-                self.weights = ic_weights
+                # 0.7×IC_IR + 0.3×固定权重（Bayesian prior）→ 单因子 5%-35% 截断
+                for f in default_weights:
+                    ic_w = ic_weights.get(f, 0.0)
+                    fixed_w = default_weights[f]
+                    blended = 0.7 * ic_w + 0.3 * fixed_w
+                    self.weights[f] = max(0.05, min(0.35, blended))
+                # 重新归一化
+                total = sum(self.weights.values())
+                if total > 1e-12:
+                    self.weights = {k: v / total for k, v in self.weights.items()}
 
         logger.info(f"合成综合得分... 权重={self.weights}")
         scores = None
@@ -246,7 +280,7 @@ class FactorCalculator:
 
         # ── 保存缓存 ──
         if self.cache_dir:
-            self._save_cache(scores)
+            self._save_cache(scores, financials_as_of)
 
         logger.info(f"综合得分完成: {len(scores)} 只股票")
         return scores
@@ -314,10 +348,15 @@ class FactorCalculator:
         """MinMax 归一化到 [0, 1]."""
         s = series.dropna()
         if len(s) < 2:
-            return pd.Series(0.5, index=series.index, dtype=float)
+            # 保留 NaN，只给有效值填 0.5
+            result = pd.Series(np.nan, index=series.index, dtype=float)
+            result.loc[s.index] = 0.5
+            return result
         min_val, max_val = s.min(), s.max()
         if max_val - min_val < 1e-12:
-            return pd.Series(0.5, index=series.index, dtype=float)
+            result = pd.Series(np.nan, index=series.index, dtype=float)
+            result.loc[s.index] = 0.5
+            return result
         result = series.copy()
         result.loc[s.index] = (s - min_val) / (max_val - min_val)
         return result
@@ -333,29 +372,38 @@ class FactorCalculator:
             df_daily = df_daily[df_daily["tradestatus"] != "suspended"]
 
         if "pe_ttm" in df_daily.columns:
-            df_daily = df_daily[df_daily["pe_ttm"].notna()]
+            df_daily = df_daily[df_daily["pe_ttm"] > 0]  # 排除亏损股
 
         n_after = len(df_daily)
-        logger.info(f"股票池过滤: {n_before} → {n_after} (排除 ST/停牌/无估值)")
+        logger.info(f"股票池过滤: {n_before} → {n_after} (排除 ST/停牌/亏损)")
         return df_daily
 
     # ── 缓存 ────────────────────────────────────────────
 
-    def _cache_key(self) -> str:
-        """缓存文件键：date_adj_useicir"""
-        return f"{self.date}_{self.adjustflag}_{int(self.use_ic_ir)}"
+    def _cache_key(self, financials_as_of: str | None = None) -> str:
+        """缓存文件键：包含所有影响结果的关键参数"""
+        parts = [
+            self.date,
+            self.adjustflag,
+            str(int(self.use_ic_ir)),
+            str(self.ic_ir_lookback),
+            f"{self.ic_ir_decay:.3f}",
+        ]
+        if financials_as_of:
+            parts.append(financials_as_of)
+        return "_".join(parts)
 
-    def _cache_path(self) -> str:
+    def _cache_path(self, financials_as_of: str | None = None) -> str:
         """缓存文件路径。"""
         from pathlib import Path
         d = Path(self.cache_dir)
         d.mkdir(exist_ok=True)
-        return str(d / f"factors_{self._cache_key()}.parquet")
+        return str(d / f"factors_{self._cache_key(financials_as_of)}.parquet")
 
-    def _load_cache(self) -> pd.DataFrame | None:
+    def _load_cache(self, financials_as_of: str | None = None) -> pd.DataFrame | None:
         """尝试从缓存加载因子得分。"""
         import os
-        path = self._cache_path()
+        path = self._cache_path(financials_as_of)
         if os.path.exists(path):
             try:
                 return pd.read_parquet(path)
@@ -363,9 +411,9 @@ class FactorCalculator:
                 return None
         return None
 
-    def _save_cache(self, df: pd.DataFrame) -> None:
+    def _save_cache(self, df: pd.DataFrame, financials_as_of: str | None = None) -> None:
         """保存因子得分到缓存。"""
         try:
-            df.to_parquet(self._cache_path(), index=True)
+            df.to_parquet(self._cache_path(financials_as_of), index=True)
         except Exception as e:
             logger.debug(f"缓存写入失败: {e}")

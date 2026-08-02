@@ -41,8 +41,9 @@ def compute_ic_ir_weights(
 
     # 1. 获取历史月末日期
     month_ends = db.query_month_ends(target_date, lookback_months)
-    if len(month_ends) < 3:
-        logger.warning(f"月末日期不足 ({len(month_ends)}), 无法计算 IC_IR")
+    min_samples = max(6, len(month_ends) // 3)
+    if len(month_ends) < min_samples:
+        logger.warning(f"月末日期不足 ({len(month_ends)} < {min_samples} 至少需要), IC_IR 回退到固定权重")
         return {}
     logger.info(f"历史月末: {month_ends[0]} → {month_ends[-1]} ({len(month_ends)} 期)")
 
@@ -107,7 +108,7 @@ def compute_ic_ir_weights(
     ic_ir = {}
     for name, ics in ic_matrix.items():
         n = len(ics)
-        if n < 3:
+        if n < max(6, len(month_ends) // 3):
             logger.debug(f"  {name}: IC 样本不足 ({n}), IC_IR=0")
             ic_ir[name] = 0.0
             continue

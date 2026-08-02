@@ -474,7 +474,7 @@ class StockDB:
                     SELECT DISTINCT ON (code) *
                     FROM financial_data
                     WHERE code = ANY(%(codes)s)
-                      AND stat_date <= %(date)s
+                      AND pub_date <= %(date)s
                     ORDER BY code, stat_date DESC
                 """
                 cur.execute(sql, {"codes": codes, "date": date})

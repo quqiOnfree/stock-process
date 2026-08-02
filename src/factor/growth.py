@@ -55,10 +55,12 @@ def calc_growth_factors(
         for src_col, factor_name in yoy_map.items():
             if src_col not in dfh.columns or factor_name not in factors:
                 continue
-            # 每只股票取最近 8 季度的 yoy 均值
+            # 每只股票取最近 8 季度的 yoy 均值（也做 clip 防止历史异常值污染）
+            # 注意：DB 按 stat_date DESC 排序（最新在前），head(8) 取最新 8 季度，tail(8) 取最老
             grouped = dfh.groupby("code")[src_col].apply(
-                lambda s: pd.to_numeric(s, errors="coerce").tail(8).mean()
+                lambda s: pd.to_numeric(s, errors="coerce").head(8).mean()
             )
+            grouped = grouped.clip(lower=-5.0, upper=5.0)
             # 对最新值和均值做加权：0.6×最新 + 0.4×历史均值
             for code in factors[factor_name].index:
                 if code in grouped.index and not pd.isna(grouped[code]):

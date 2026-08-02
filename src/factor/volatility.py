@@ -37,17 +37,17 @@ def calc_volatility_factors(df_daily_hist: pd.DataFrame) -> pd.DataFrame:
 
         row = {"code": code}
 
-        # 年化波动率 → 取负（低波=高分）
+        # 年化波动率 → 取负（低波=高分），零波动设为 NaN（无交易/停牌）
         daily_std = returns.std()
-        row["neg_vol"] = float(-daily_std * np.sqrt(252)) if daily_std > 0 else 0.0
+        row["neg_vol"] = float(-daily_std * np.sqrt(252)) if daily_std > 1e-8 else np.nan
 
         # 下行波动率 → 取负
         downside = returns[returns < 0]
-        if len(downside) > 1:
+        if len(downside) > 1 and downside.std() > 1e-8:
             ds = float(downside.std() * np.sqrt(252))
         else:
-            ds = 0.0
-        row["neg_downside_vol"] = float(-ds)
+            ds = np.nan
+        row["neg_downside_vol"] = float(-ds) if not np.isnan(ds) else np.nan
 
         # 最大回撤 → 取负（回撤越小=得分越高）
         if "close" in group.columns:

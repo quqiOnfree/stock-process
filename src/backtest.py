@@ -9,6 +9,12 @@
 管线:
     schedule 生成 → 逐期: 因子计算 → 选股 → 持仓期日收益 → 换手率
     → 拼接净值曲线 → 计算绩效指标
+
+风控 & 优化:
+    1. 行业集中度上限: 单行业 ≤ industry_cap 只
+    2. 波动率目标: 动态降仓至目标年化波动
+    3. 持仓缓冲区: 只有排名大幅偏离才换仓
+    4. 因子权重 EMA 平滑 + 硬上限
 """
 
 from dataclasses import dataclass
@@ -51,14 +57,22 @@ class Backtester:
         db: 数据库连接
         start_date: 回测起始日期
         end_date: 回测结束日期
-        frequency: 调仓频率，"monthly" | "weekly"
-        top_n: 每期持有的股票数量
-        weighting: 权重方案，"equal" | "score"
+        top_n: 每期持有股票数 (default 10)
+        frequency: 调仓频率 "monthly" | "bimonthly" | "quarterly" | "weekly"
+        weighting: 权重方案 "equal" | "score"
         adjustflag: 复权类型
         use_ic_ir: 是否使用 IC_IR 动态权重
         ic_ir_lookback: IC_IR 回溯月数
-        ic_ir_decay: IC_IR 衰减系数
-        transaction_cost: 单边交易成本（默认 0.1%）
+        ic_ir_decay: IC_IR 衰减系数 (0.82=半衰期~3.5月)
+        transaction_cost: 单边交易成本
+
+        industry_cap: 单行业最大股票数 (0=关闭)
+        vol_target: 目标年化波动率 (0=关闭)
+        vol_lookback: 波动率估算回溯天数
+        buffer_buy_rank: 持仓缓冲买入阈值 (≤此排名强制买入, 0=关闭)
+        buffer_sell_rank: 持仓缓冲卖出阈值 (>此排名强制卖出, 0=关闭)
+        ic_ir_smooth_alpha: 因子权重 EMA 平滑系数
+        ic_ir_max_change: 因子权重单期最大变化 (绝对值)
     """
 
     def __init__(
@@ -66,35 +80,67 @@ class Backtester:
         db: StockDB,
         start_date: str,
         end_date: str,
+        top_n: int = 10,
         frequency: str = "monthly",
-        top_n: int = 30,
         weighting: str = "equal",
         adjustflag: str = "backward",
         use_ic_ir: bool = True,
         ic_ir_lookback: int = 12,
-        ic_ir_decay: float = 0.9,
+        ic_ir_decay: float = 0.82,
         transaction_cost: float = 0.001,
+        # 风控
+        industry_cap: int = 3,
+        vol_target: float = 0.0,
+        vol_lookback: int = 60,
+        # 缓冲 zone
+        buffer_buy_rank: int = 10,
+        buffer_sell_rank: int = 20,
+        # 权重稳定
+        ic_ir_smooth_alpha: float = 0.3,
+        ic_ir_max_change: float = 0.10,
     ):
         self.db = db
         self.start_date = start_date
         self.end_date = end_date
-        self.frequency = frequency
         self.top_n = top_n
+        self.frequency = frequency
+        valid_frequencies = {"monthly", "bimonthly", "quarterly", "weekly"}
+        if self.frequency not in valid_frequencies:
+            raise ValueError(
+                f"不支持的调仓频率: '{self.frequency}'，可选: {sorted(valid_frequencies)}"
+            )
         self.weighting = weighting
         self.adjustflag = adjustflag
         self.use_ic_ir = use_ic_ir
         self.ic_ir_lookback = ic_ir_lookback
         self.ic_ir_decay = ic_ir_decay
         self.transaction_cost = transaction_cost
+        self.industry_cap = industry_cap
+        self.vol_target = vol_target
+        self.vol_lookback = vol_lookback
+        self.buffer_buy_rank = buffer_buy_rank
+        self.buffer_sell_rank = buffer_sell_rank
+        self.ic_ir_smooth_alpha = ic_ir_smooth_alpha
+        self.ic_ir_max_change = ic_ir_max_change
+
+        # 跨期状态
+        self._ema_weights: dict[str, float] | None = None
+        self._prev_raw_weights: dict[str, float] | None = None
 
     # ── 主入口 ─────────────────────────────────────────
 
     def run(self) -> BacktestResult:
         """执行回测。"""
+        # 重置跨期状态，防止重复调用时状态泄漏
+        self._ema_weights = None
+        self._prev_raw_weights = None
+
         logger.info("=" * 50)
         logger.info(f"回测启动: {self.start_date} → {self.end_date}")
         logger.info(f"调仓频率: {self.frequency}, 持仓数: {self.top_n}, "
                      f"权重: {self.weighting}, IC_IR: {self.use_ic_ir}")
+        logger.info(f"风控: 行业上限={self.industry_cap}, 波动目标={self.vol_target}, "
+                     f"缓冲=({self.buffer_buy_rank},{self.buffer_sell_rank})")
         logger.info("=" * 50)
 
         # 1. 生成调仓日
@@ -118,15 +164,15 @@ class Backtester:
 
         prev_holdings: dict[str, float] | None = None
         prev_date: str | None = None
+        all_portfolio_rets: list[pd.Series] = []  # 累积所有日收益用于波动率估计
 
         for i, rebal_date in enumerate(schedule):
             logger.info(f"[{i+1}/{len(schedule)}] 调仓日: {rebal_date}")
 
             try:
-                portfolio, factor_w = self._compute_portfolio(rebal_date)
+                portfolio, factor_w = self._compute_portfolio(rebal_date, prev_holdings)
             except Exception:
                 logger.error(f"  因子计算失败: {traceback.format_exc()}")
-                # 沿用上一期持仓
                 portfolio = prev_holdings or {}
                 factor_w = factor_weights_log[-1]["weights"] if factor_weights_log else {}
 
@@ -135,6 +181,9 @@ class Backtester:
                 prev_holdings = None
                 prev_date = rebal_date
                 continue
+
+            # ── 因子权重稳定化 ──
+            factor_w = self._stabilize_weights(factor_w)
 
             holdings_log.append({"date": rebal_date, "holdings": dict(portfolio)})
             factor_weights_log.append({"date": rebal_date, "weights": dict(factor_w)})
@@ -146,10 +195,13 @@ class Backtester:
 
                 # 计算持仓期日收益率
                 daily_ret = self._compute_daily_returns(
-                    prev_holdings, prev_date, rebal_date,
+                    prev_holdings, prev_date, rebal_date, turnover,
                 )
                 if daily_ret is not None and len(daily_ret) > 0:
+                    # 波动率目标缩放
+                    daily_ret = self._apply_vol_target(daily_ret, all_portfolio_rets)
                     all_daily_returns.append(daily_ret)
+                    all_portfolio_rets.append(daily_ret)
                     period_ret = (1 + daily_ret).prod() - 1
                     period_returns[rebal_date] = float(period_ret)
 
@@ -161,8 +213,6 @@ class Backtester:
             combined_ret = pd.concat(all_daily_returns)
             combined_ret = combined_ret[~combined_ret.index.duplicated(keep="first")]
             combined_ret = combined_ret.sort_index()
-            # 扣除交易成本（只在调仓日发生时扣除）
-            # 简化处理：从日收益中均匀扣除
             equity = (1 + combined_ret).cumprod()
         else:
             combined_ret = pd.Series(dtype=float)
@@ -199,25 +249,32 @@ class Backtester:
     # ── 调度 ───────────────────────────────────────────
 
     def _generate_schedule(self) -> list[str]:
-        """生成调仓日期列表。
-
-        Monthly: 每月最后一个交易日
-        Weekly: 每周最后一个交易日
-        """
-        # 取回测区间内所有交易日
+        """生成调仓日期列表。"""
         all_dates = self._get_trading_days(self.start_date, self.end_date)
         if not all_dates:
             return []
 
         dates = pd.DatetimeIndex(sorted(all_dates))
-
-        # 用 Series 做 groupby，避免 DatetimeIndex.groupby 的兼容问题
         s = pd.Series(dates, index=dates)
-        if self.frequency == "weekly":
+
+        # 先按月度分组取月末
+        gb = s.groupby(s.dt.strftime("%Y-%m"))
+        monthly = [g.iloc[-1] for _, g in gb]
+
+        # stride 控制调仓间隔
+        stride_map = {"monthly": 1, "bimonthly": 2, "quarterly": 3, "weekly": 0}
+        stride = stride_map[self.frequency]
+
+        if stride == 0:  # weekly: 按 ISO 周
             gb = s.groupby(s.dt.strftime("%G-W%V"))
-        else:  # monthly
-            gb = s.groupby(s.dt.strftime("%Y-%m"))
-        schedule = [g.iloc[-1] for _, g in gb]
+            schedule = [g.iloc[-1] for _, g in gb]
+        else:
+            schedule = monthly[::stride]
+            # 对齐到标准日历年月
+            if self.frequency == "quarterly":
+                schedule = [d for d in schedule if d.month in (3, 6, 9, 12)]
+            elif self.frequency == "bimonthly":
+                schedule = [d for d in schedule if d.month % 2 == 0]
 
         return sorted(set(d.strftime("%Y-%m-%d") for d in schedule))
 
@@ -235,11 +292,12 @@ class Backtester:
 
     # ── 选股 ───────────────────────────────────────────
 
-    def _compute_portfolio(self, date: str) -> tuple[dict[str, float], dict[str, float]]:
+    def _compute_portfolio(
+        self, date: str, prev_holdings: dict[str, float] | None = None,
+    ) -> tuple[dict[str, float], dict[str, float]]:
         """在给定日期运行因子计算，返回 (持仓权重, 因子权重)。
 
-        Returns:
-            ({code: weight}, {factor_name: weight})
+        选股管线: 行业上限 + 缓冲 zone 合并处理。
         """
         calc = FactorCalculator(
             self.db, date,
@@ -253,39 +311,152 @@ class Backtester:
         if scores.empty:
             return {}, {}
 
-        # 按 composite 排序，取 Top N
-        top = scores.nlargest(self.top_n, "composite")
+        ranked = scores.sort_values("composite", ascending=False)
+        has_ind = "industry" in scores.columns
+        use_buffer = (
+            prev_holdings is not None
+            and self.buffer_buy_rank > 0
+            and self.buffer_sell_rank > 0
+        )
 
-        if self.weighting == "equal":
-            weights = {code: 1.0 / len(top) for code in top.index}
-        else:  # score-weighted (softmax)
-            comp = top["composite"].clip(lower=0)
-            total = comp.sum()
-            if total > 1e-12:
-                weights = {code: float(comp.loc[code] / total) for code in top.index}
-            else:
-                weights = {code: 1.0 / len(top) for code in top.index}
+        # ── 确定保留的旧持仓（缓冲 zone 保护，不受行业上限限制）──
+        keep: dict[str, float] = {}
+        if use_buffer:
+            for c, w in prev_holdings.items():
+                if c not in ranked.index:
+                    continue  # 退市/停牌，清掉
+                pos = ranked.index.get_loc(c)
+                if pos < self.buffer_sell_rank:
+                    keep[c] = w  # 排名在卖出阈值内，保留
+
+        # ── 行业上限计数（keep 先占坑）──
+        ind_count: dict[str, int] = {}
+        for c in keep:
+            if has_ind and self.industry_cap > 0:
+                ind = scores.loc[c, "industry"]
+                if isinstance(ind, float) and pd.isna(ind):
+                    ind = "__unknown__"
+                ind_count[ind] = ind_count.get(ind, 0) + 1
+
+        # ── 买入缓冲：Top-N 强制选中（无视行业上限）──
+        if use_buffer and self.buffer_buy_rank > 0:
+            for code in ranked.index:
+                if len(keep) >= self.top_n:
+                    break
+                pos = ranked.index.get_loc(code)
+                if pos < self.buffer_buy_rank and code not in keep:
+                    keep[code] = 0.0
+                    # 同步更新行业计数
+                    if has_ind and self.industry_cap > 0:
+                        ind = scores.loc[code, "industry"]
+                        if isinstance(ind, float) and pd.isna(ind):
+                            ind = "__unknown__"
+                        ind_count[ind] = ind_count.get(ind, 0) + 1
+
+        # ── 逐行选股，行业上限生效 ──
+        selected: dict[str, float] = dict(keep)
+        for code in ranked.index:
+            if len(selected) >= self.top_n:
+                break
+            if code in selected:
+                continue
+
+            # 行业上限检查
+            if has_ind and self.industry_cap > 0:
+                ind = scores.loc[code, "industry"]
+                if isinstance(ind, float) and pd.isna(ind):
+                    ind = "__unknown__"
+                if ind_count.get(ind, 0) >= self.industry_cap:
+                    continue
+                ind_count[ind] = ind_count.get(ind, 0) + 1
+
+            selected[code] = 0.0
+
+        # ── 强制补足（行业上限放松）──
+        if len(selected) < self.top_n:
+            for code in ranked.index:
+                if len(selected) >= self.top_n:
+                    break
+                if code not in selected:
+                    selected[code] = 0.0
+
+        # ── 赋权 ──
+        weights = self._assign_weights(scores, selected)
 
         return weights, dict(calc.weights)
+
+    def _assign_weights(
+        self, scores: pd.DataFrame, selected: dict[str, float],
+    ) -> dict[str, float]:
+        """给选中的股票赋权。"""
+        if not selected:
+            return {}
+
+        if self.weighting == "equal":
+            n = len(selected)
+            return {c: 1.0 / n for c in selected}
+
+        # score-weighted
+        comp = scores["composite"].reindex(list(selected.keys())).clip(lower=0)
+        total = comp.sum()
+        if total > 1e-12:
+            return {c: float(comp.loc[c] / total) for c in selected}
+        n = len(selected)
+        return {c: 1.0 / n for c in selected}
+
+    # ── 因子权重稳定化 ─────────────────────────────────
+
+    def _stabilize_weights(self, raw_weights: dict[str, float]) -> dict[str, float]:
+        """EMA 平滑 + 硬上限，稳定因子权重变化。"""
+        if not raw_weights:
+            return raw_weights
+
+        w = dict(raw_weights)
+
+        # 保存上一期原始权重用于硬上限比较，同时记录当前原始权重供下一期使用
+        prev_raw = self._prev_raw_weights
+        self._prev_raw_weights = dict(raw_weights)
+
+        # ── EMA 平滑 ──
+        if self.ic_ir_smooth_alpha > 0:
+            if self._ema_weights is None:
+                self._ema_weights = dict(w)
+            else:
+                alpha = self.ic_ir_smooth_alpha
+                for f in w:
+                    old = self._ema_weights.get(f, w[f])
+                    w[f] = alpha * w[f] + (1 - alpha) * old
+                self._ema_weights = dict(w)
+
+        # ── 硬上限 ──
+        if prev_raw is not None and self.ic_ir_max_change > 0:
+            capped: dict[str, float] = {}
+            overflow = 0.0
+            for f in w:
+                prev_value = prev_raw.get(f, w[f])
+                delta = w[f] - prev_value
+                max_d = self.ic_ir_max_change
+                capped[f] = prev_value + max(-max_d, min(max_d, delta))
+                overflow += w[f] - capped[f]
+
+            # overflow 按 |weight| 比例重新分配
+            if abs(overflow) > 1e-12:
+                total_abs = sum(abs(capped.get(f, 0.0)) for f in capped)
+                if total_abs > 1e-12:
+                    for f in capped:
+                        capped[f] += overflow * abs(capped[f]) / total_abs
+
+            w = capped
+
+        return w
 
     # ── 收益计算 ───────────────────────────────────────
 
     def _compute_daily_returns(
         self, holdings: dict[str, float], date_from: str, date_to: str,
+        turnover: float = 0.0,
     ) -> pd.Series | None:
-        """计算持仓期内的日频组合收益率。
-
-        组合日收益 = Σ(weight_i × stock_daily_return_i)
-
-        Args:
-            holdings: {code: weight}
-            date_from: 持仓起始日（调仓日，以当日 close 买入）
-            date_to: 持仓结束日（下次调仓日，以当日 close 卖出）
-
-        Returns:
-            Series index=trade_date, values=portfolio daily return.
-            首个日期是 date_from 后第一个交易日。
-        """
+        """计算持仓期内的日频组合收益率。"""
         codes = list(holdings.keys())
         if not codes:
             return None
@@ -296,7 +467,6 @@ class Backtester:
         if df.empty:
             return None
 
-        # 透视: rows=date, cols=code, values=close
         pivot = df.pivot_table(
             index="trade_date", columns="code", values="close", aggfunc="first",
         )
@@ -305,10 +475,8 @@ class Backtester:
         if len(pivot) < 2:
             return None
 
-        # 日收益率
         daily_ret = pivot.pct_change().dropna(how="all")
 
-        # 组合加权日收益
         weight_sum = 0.0
         portfolio_ret = pd.Series(0.0, index=daily_ret.index)
         for code, w in holdings.items():
@@ -320,15 +488,40 @@ class Backtester:
         if weight_sum < 0.01:
             return None
 
-        # 归一化：按实际参与股票的比例缩放
         portfolio_ret = portfolio_ret / weight_sum
 
-        # 扣除交易成本（分摊到每天）
         if self.transaction_cost > 0 and len(portfolio_ret) > 0:
-            daily_cost = self.transaction_cost / max(len(portfolio_ret), 1)
+            cost = self.transaction_cost * turnover
+            daily_cost = cost / max(len(portfolio_ret), 1)
             portfolio_ret = portfolio_ret - daily_cost
 
         return portfolio_ret
+
+    def _apply_vol_target(
+        self,
+        period_ret: pd.Series,
+        all_rets: list[pd.Series],
+    ) -> pd.Series:
+        """波动率目标缩放。"""
+        if self.vol_target <= 0:
+            return period_ret
+
+        # 比较总交易日数，而非调仓期数
+        total_days = sum(len(s) for s in all_rets)
+        if total_days < self.vol_lookback:
+            return period_ret
+
+        # 拼接全部历史收益（非仅最近 3 期）
+        hist = pd.concat(all_rets)
+        if len(hist) < self.vol_lookback:
+            return period_ret
+
+        recent_vol = hist.tail(self.vol_lookback).std(ddof=1) * np.sqrt(252)
+        if recent_vol < 1e-6:
+            return period_ret
+
+        scale = min(1.0, self.vol_target / recent_vol)
+        return period_ret * scale
 
     # ── 换手率 ─────────────────────────────────────────
 
@@ -336,10 +529,7 @@ class Backtester:
     def _compute_turnover(
         old_holdings: dict[str, float], new_holdings: dict[str, float],
     ) -> float:
-        """计算单边换手率 = Σ|new_w - old_w| / 2。
-
-        值域 [0, 1]: 0 = 完全不变, 1 = 全部换仓。
-        """
+        """计算单边换手率 = Σ|new_w - old_w| / 2。"""
         all_codes = set(old_holdings.keys()) | set(new_holdings.keys())
         if not all_codes:
             return 0.0
@@ -365,37 +555,30 @@ class Backtester:
         nv = equity.dropna()
         ret = daily_returns.dropna()
 
-        # 年化收益 (CAGR)
         trading_days = 252
         years = len(nv) / trading_days
         total_ret = float(nv.iloc[-1] / nv.iloc[0] - 1)
         annual_ret = float((1 + total_ret) ** (1 / years) - 1) if years > 0 else float("nan")
 
-        # 年化波动率
         ann_vol = float(ret.std(ddof=1) * np.sqrt(trading_days)) if len(ret) >= 2 else float("nan")
 
-        # 夏普比率 (假设无风险利率 3%)
         rf = 0.03
         daily_mean = ret.mean()
         ann_mean_ret = float(daily_mean * trading_days)
         sharpe = float((ann_mean_ret - rf) / ann_vol) if ann_vol and abs(ann_vol) > 1e-12 else float("nan")
 
-        # 最大回撤
         running_max = nv.cummax()
         drawdown = (nv - running_max) / running_max
         max_dd = float(drawdown.min())
         max_dd_idx = drawdown.idxmin()
         max_dd_date = str(max_dd_idx) if pd.notna(max_dd_idx) else None
 
-        # 卡玛比率
         calmar = float((annual_ret - rf) / abs(max_dd)) if abs(max_dd) > 1e-12 else float("nan")
 
-        # 胜率
         pos_days = int((ret > 0).sum())
         neg_days = int((ret < 0).sum())
         win_rate = float(pos_days / (pos_days + neg_days)) if (pos_days + neg_days) > 0 else float("nan")
 
-        # 盈亏比
         if pos_days > 0 and neg_days > 0:
             avg_win = float(ret[ret > 0].mean())
             avg_loss = float(abs(ret[ret < 0].mean()))

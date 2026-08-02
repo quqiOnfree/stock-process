@@ -1,4 +1,4 @@
-"""示例 08：多因子回测 — 月度调仓 + 绩效图表。
+"""示例 08：多因子回测 — 月度调仓 + 风控 + 绩效图表。
 
 运行: uv run python examples/08_backtest.py
 
@@ -32,15 +32,25 @@ def main():
     # ── 回测 ──
     bt = Backtester(
         db,
-        start_date="2023-01-01",
-        end_date="2026-07-20",
-        frequency="monthly",
-        top_n=30,
+        start_date="2022-01-01",
+        end_date="2026-07-24",
+        top_n=20,
+        frequency="weekly",
         weighting="equal",
         adjustflag="backward",
         use_ic_ir=True,
+        # 风控
+        industry_cap=5,
+        vol_target=0.0,        # 关闭，纯多头天然不利
+        vol_lookback=60,
+        # 缓冲 zone
+        buffer_buy_rank=20,
+        buffer_sell_rank=30,   # top_n=20 时 rank>30 才卖
+        # 权重稳定
         ic_ir_lookback=12,
-        ic_ir_decay=0.9,
+        ic_ir_decay=0.82,
+        ic_ir_smooth_alpha=0.3,
+        ic_ir_max_change=0.10,
         transaction_cost=0.001,
     )
 
@@ -107,10 +117,10 @@ def main():
     if result.holdings_log:
         last = result.holdings_log[-1]
         print(f"\n{'='*60}")
-        print(f"  最新一期持仓 Top 10 [{last['date']}]")
+        print(f"  最新一期持仓 [{last['date']}]")
         print(f"{'='*60}")
         sorted_holdings = sorted(last["holdings"].items(), key=lambda x: -x[1])
-        for code, w in sorted_holdings[:10]:
+        for code, w in sorted_holdings:
             print(f"    {code}: {w:.2%}")
 
     db.close()

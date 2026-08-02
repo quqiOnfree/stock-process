@@ -28,24 +28,24 @@ def calc_value_factors(df_daily: pd.DataFrame) -> pd.DataFrame:
 
     factors = {}
 
-    # EP = ln(1/PE) = -ln(PE)，只取 PE > 0
+    # EP = ln(1/PE) = -ln(PE)，PE < 0.01 → NaN（微利股排除）
     if "pe_ttm" in df.columns:
-        pe = df["pe_ttm"].where(df["pe_ttm"] > 0, other=np.nan)
+        pe = df["pe_ttm"].where(df["pe_ttm"] > 0.01, other=np.nan)
         factors["ep"] = np.log(1.0 / pe)
 
     # BP = ln(1/PB)
     if "pb_mrq" in df.columns:
-        pb = df["pb_mrq"].where(df["pb_mrq"] > 0, other=np.nan)
+        pb = df["pb_mrq"].where(df["pb_mrq"] > 0.01, other=np.nan)
         factors["bp"] = np.log(1.0 / pb)
 
     # SP = ln(1/PS)
     if "ps_ttm" in df.columns:
-        ps = df["ps_ttm"].where(df["ps_ttm"] > 0, other=np.nan)
+        ps = df["ps_ttm"].where(df["ps_ttm"] > 0.01, other=np.nan)
         factors["sp"] = np.log(1.0 / ps)
 
     # CFP = ln(1/PCF)
     if "pcf_ncf_ttm" in df.columns:
-        pcf = df["pcf_ncf_ttm"].where(df["pcf_ncf_ttm"] > 0, other=np.nan)
+        pcf = df["pcf_ncf_ttm"].where(df["pcf_ncf_ttm"] > 0.01, other=np.nan)
         factors["cfp"] = np.log(1.0 / pcf)
 
     result = pd.DataFrame(factors, index=df.index)
